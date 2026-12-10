@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { createHash, timingSafeEqual } from "node:crypto";
@@ -36,6 +36,15 @@ interface RelayRequestEntry {
    */
   expiresAt: number;
   waiters: ((decisions: unknown[]) => void)[];
+  /**
+   * Last time its gateway asked for it (posted it, or polled for an
+   * answer). A gateway that is waiting polls every 25 seconds; one that
+   * stopped asking has gone. See REQUEST_LEASE_MS and the memory budget.
+   */
+  lastPolled: number;
+  /** Size of the sealed request, and of the decisions received for it. */
+  bytes: number;
+  decisionBytes: number;
 }
 
 interface Pairing {
@@ -53,7 +62,7 @@ interface Pairing {
   /** Last time a PWA page with this pairing said hello (push or not). */
   lastSeen?: number;
   /** The one-time pairing blob, until a phone collects it or it expires. */
-  claim?: { payload: unknown; ts: number };
+  claim?: { payload: unknown; ts: number; bytes: number };
   /** When a phone collected the claim — the pairing is spoken for. */
   claimedAt?: number;
   /** The server's last heartbeat, sealed. */
@@ -75,6 +84,41 @@ interface StoredStatus {
 
 const MAX_BODY = 64 * 1024;
 const REQUEST_TTL_MS = 30 * 60 * 1000;
+/**
+ * Past REQUEST_TTL_MS, a request stays only while its gateway is still
+ * asking for it, for as long as its own ttlSec allows (24 h at most).
+ * A gateway that is waiting polls every 25 seconds; this is how long
+ * the relay keeps a request after its gateway last asked. Before 0.9.4
+ * every request went after 30 minutes, and a request that nobody waits
+ * for still does: 24 hours were otherwise 24 hours of memory for anyone.
+ */
+const REQUEST_LEASE_MS = 5 * 60 * 1000;
+/**
+ * What the relay holds in memory for others — sealed requests, the
+ * decisions sent for them, pairing claims — has a ceiling. Without it,
+ * one address could post 1,200 requests of 64 KB a minute within every
+ * other limit (measured on 0.9.3): a relay in a 256 MB container would
+ * run out of memory within minutes.
+ * Real use holds kilobytes: a few requests in flight, a few KB each.
+ * 32 MB leaves a 256 MB container room for everything else (sockets,
+ * bodies being read, the garbage a flood makes). SANDGATE_RELAY_MEMORY_MB
+ * changes it.
+ */
+const DEFAULT_MAX_HELD_BYTES = 32 * 1024 * 1024;
+/**
+ * When the ceiling is reached, requests whose gateway has not asked for
+ * them for this long go first (oldest first): their gateway got its
+ * answer and left, or died. One that is waiting asks every 25 seconds.
+ */
+const IDLE_EVICT_MS = 60 * 1000;
+/**
+ * A pairing claim carries the sealed channel secret and a name: a few
+ * hundred bytes. A server's heartbeat is under 1 KB in practice, and
+ * about 8 KB at worst (every doctor finding failing, details included).
+ * Both are capped well above that; a heartbeat is also kept on disk.
+ */
+const MAX_CLAIM_BYTES = 8 * 1024;
+const MAX_STATUS_BYTES = 16 * 1024;
 /**
  * A pairing link lives this long, then the sealed secret it points at is
  * gone. Long enough to walk to your phone; short enough that a link in a
@@ -313,6 +357,20 @@ const BASE_HEADERS = {
  * The operator's metrics token, if any. Too short to resist guessing
  * means no metrics at all rather than weak ones.
  */
+/** SANDGATE_RELAY_MEMORY_MB, or the default when it is unset or not a positive number. */
+function maxHeldFromEnv(raw: string | undefined): number {
+  const mb = Number(raw);
+  if (raw === undefined || raw === "") return DEFAULT_MAX_HELD_BYTES;
+  if (!Number.isFinite(mb) || mb <= 0) {
+    console.error(`SANDGATE_RELAY_MEMORY_MB=${raw} is not a positive number: using ${DEFAULT_MAX_HELD_BYTES / 1024 / 1024} MB.`);
+    return DEFAULT_MAX_HELD_BYTES;
+  }
+  return Math.floor(mb * 1024 * 1024);
+}
+
+/** What a sealed blob weighs, as the relay keeps it. */
+const sizeOf = (payload: unknown): number => JSON.stringify(payload)?.length ?? 0;
+
 const MIN_METRICS_TOKEN = 24;
 function metricsTokenDigest(raw: string | undefined): Buffer | null {
   // A token read from a file or a compose list often carries a newline.
@@ -350,6 +408,10 @@ export async function startRelay(opts: {
   metricsToken?: string;
   /** Address to listen on; defaults to SANDGATE_RELAY_HOST, else every interface. */
   host?: string;
+  /** Memory ceiling for what the relay holds for others; defaults to SANDGATE_RELAY_MEMORY_MB, else 32 MB. */
+  maxHeldBytes?: number;
+  /** Tests only: how long a request must go unasked-for before a full relay may drop it. */
+  idleEvictMs?: number;
 }): Promise<{
   close: () => void;
   port: number;
@@ -358,6 +420,8 @@ export async function startRelay(opts: {
   metricsEnabled: boolean;
 }> {
   const claimTtl = opts.claimTtlMs ?? CLAIM_TTL_MS;
+  const maxHeld = opts.maxHeldBytes ?? maxHeldFromEnv(process.env.SANDGATE_RELAY_MEMORY_MB);
+  const idleEvictMs = opts.idleEvictMs ?? IDLE_EVICT_MS;
   const metricsDigest = metricsTokenDigest(opts.metricsToken ?? process.env.SANDGATE_METRICS_TOKEN);
   /** Constant time, and on digests so the token's length leaks nothing either. */
   const metricsAuthorized = (req: IncomingMessage): boolean => {
@@ -383,9 +447,42 @@ export async function startRelay(opts: {
   } else {
     const keys = webpush.generateVAPIDKeys();
     state = { vapid: keys, subscriptions: {}, statuses: {} };
-    writeFileSync(statePath, JSON.stringify(state), { mode: 0o600 });
   }
-  const persist = () => writeFileSync(statePath, JSON.stringify(state), { mode: 0o600 });
+  /**
+   * Whole or not at all. Written in place, a file cut short by a crash
+   * mid-write (the kernel's out-of-memory killer does not wait) left a
+   * relay that could not start again, and with the VAPID keys in that
+   * file, every phone to pair again. A rename swaps the new file in at
+   * once: a crash leaves the old one, never half of either.
+   */
+  const persist = () => {
+    const data = JSON.stringify(state);
+    const tmp = `${statePath}.tmp`;
+    const dropTmp = () => {
+      try {
+        rmSync(tmp, { force: true });
+      } catch {
+        // Left behind, it is overwritten by the next save.
+      }
+    };
+    try {
+      writeFileSync(tmp, data, { mode: 0o600 });
+    } catch (err) {
+      // A full disk, say: the error goes where it always went, and the
+      // file on disk is still the previous one, whole.
+      dropTmp();
+      throw err;
+    }
+    try {
+      renameSync(tmp, statePath);
+    } catch {
+      // A filesystem that will not rename over the file: write it in
+      // place, as before 0.9.4, rather than not at all.
+      dropTmp();
+      writeFileSync(statePath, data, { mode: 0o600 });
+    }
+  };
+  if (!existsSync(statePath)) persist();
   // Apple's push service rejects invalid VAPID subjects (a .local mailto
   // qualifies); use a real https URL and log delivery failures instead of
   // swallowing them.
@@ -401,6 +498,10 @@ export async function startRelay(opts: {
     claimsIssued: 0,
     claimsCollected: 0,
     rateLimited: 0,
+    /** Requests dropped to stay under the memory ceiling. */
+    evicted: 0,
+    /** Calls refused because the ceiling was reached and nothing could go. */
+    full: 0,
   };
 
   const ipHits = new Map<string, number[]>();
@@ -512,6 +613,55 @@ export async function startRelay(opts: {
     }
   };
 
+  /**
+   * Everything held in memory for others, in bytes. Counted afresh each
+   * time rather than kept as a running total: a total that drifted
+   * upward would one day refuse real requests, and this is cheap (a
+   * few requests in flight; a thousand or so with the relay full).
+   */
+  const held = (): number => {
+    let total = 0;
+    for (const p of pairings.values()) {
+      if (p.claim) total += p.claim.bytes;
+      for (const e of p.requests.values()) total += e.bytes + e.decisionBytes;
+    }
+    return total;
+  };
+
+  /**
+   * Room for `bytes` more under the memory ceiling. Over it, requests no
+   * gateway is asking for any more go first, the longest forgotten
+   * first; one that a gateway is waiting on is never dropped, nor
+   * `keep` (the request a decision is arriving for). Nothing left to
+   * drop: false, and the caller says the relay is full — retryable.
+   */
+  const makeRoom = (bytes: number, keep?: RelayRequestEntry): boolean => {
+    let total = held();
+    if (total + bytes <= maxHeld) return true;
+    const now = Date.now();
+    const idle: { pairId: string; pairing: Pairing; entry: RelayRequestEntry }[] = [];
+    for (const [pairId, pairing] of pairings) {
+      for (const entry of pairing.requests.values()) {
+        if (entry !== keep && entry.waiters.length === 0 && now - entry.lastPolled >= idleEvictMs) {
+          idle.push({ pairId, pairing, entry });
+        }
+      }
+    }
+    idle.sort((a, b) => a.entry.lastPolled - b.entry.lastPolled);
+    for (const { pairId, pairing, entry } of idle) {
+      if (total + bytes <= maxHeld) break;
+      pairing.requests.delete(entry.requestId);
+      total -= entry.bytes + entry.decisionBytes;
+      metrics.evicted++;
+      // The phones stop showing it, as after an abandon.
+      notifyListeners(pairing, "decision", pairId);
+    }
+    if (total + bytes <= maxHeld) return true;
+    metrics.full++;
+    return false;
+  };
+  const fullResponse = { error: "The relay is full right now. Try again shortly.", retryable: true };
+
   /** Housekeeping, every minute; `now` is for tests. */
   const sweep = (now = Date.now()) => {
     const claimCutoff = now - claimTtl;
@@ -519,9 +669,16 @@ export async function startRelay(opts: {
       for (const [id, entry] of p.requests) {
         // Two minutes past its expiry: room for a gateway's last long-poll.
         // The expiry is the gateway's own timeout (24 h at most, 30 min for
-        // gateways that send none): a request meant to wait hours for a
-        // human used to be dropped after 30 minutes regardless.
-        if (now > entry.expiresAt + 2 * 60_000) p.requests.delete(id);
+        // gateways that send none).
+        const expired = now > entry.expiresAt + 2 * 60_000;
+        // Past 30 minutes, it stays only while its gateway is still asking
+        // (a long-poll open now, or one within the lease). Nobody asking:
+        // gone at 30 minutes, as every request was before 0.9.4.
+        const forgotten =
+          now - entry.ts > REQUEST_TTL_MS &&
+          entry.waiters.length === 0 &&
+          now - entry.lastPolled > REQUEST_LEASE_MS;
+        if (expired || forgotten) p.requests.delete(id);
       }
       if (p.claim && p.claim.ts < claimCutoff) p.claim = undefined;
     }
@@ -699,6 +856,14 @@ export async function startRelay(opts: {
           `sandgate_relay_claims_collected_total ${metrics.claimsCollected}`,
           "# TYPE sandgate_relay_rate_limited_total counter",
           `sandgate_relay_rate_limited_total ${metrics.rateLimited}`,
+          "# TYPE sandgate_relay_held_bytes gauge",
+          `sandgate_relay_held_bytes ${held()}`,
+          "# TYPE sandgate_relay_held_max_bytes gauge",
+          `sandgate_relay_held_max_bytes ${maxHeld}`,
+          "# TYPE sandgate_relay_evicted_total counter",
+          `sandgate_relay_evicted_total ${metrics.evicted}`,
+          "# TYPE sandgate_relay_full_total counter",
+          `sandgate_relay_full_total ${metrics.full}`,
           "# TYPE sandgate_relay_active_requests gauge",
           `sandgate_relay_active_requests ${activeRequests}`,
           "# TYPE sandgate_relay_pairings gauge",
@@ -827,8 +992,11 @@ export async function startRelay(opts: {
         if (!validId(body.pairId) || !body.payload) {
           return json(res, 400, { error: "pairId and payload required" });
         }
+        const bytes = sizeOf(body.payload);
+        if (bytes > MAX_CLAIM_BYTES) return json(res, 413, { error: "pairing claim too large" });
         const pairing = getPairing(body.pairId);
-        pairing.claim = { payload: body.payload, ts: Date.now() };
+        if (!makeRoom(bytes - (pairing.claim?.bytes ?? 0))) return json(res, 503, fullResponse);
+        pairing.claim = { payload: body.payload, ts: Date.now(), bytes };
         metrics.claimsIssued++;
         return json(res, 200, { ok: true });
       }
@@ -857,7 +1025,11 @@ export async function startRelay(opts: {
         const pairing = getPairing(body.pairId);
         // A gateway retrying a request whose first answer it never got:
         // the same request, not a new one — keep any decision it has.
-        if (pairing.requests.has(body.requestId)) return json(res, 200, { ok: true });
+        const repeat = pairing.requests.get(body.requestId);
+        if (repeat) {
+          repeat.lastPolled = Date.now();
+          return json(res, 200, { ok: true });
+        }
 
         const now = Date.now();
         pairing.recent = pairing.recent.filter((t) => now - t < RATE_WINDOW_MS);
@@ -872,6 +1044,8 @@ export async function startRelay(opts: {
               "answer or let the pending ones expire.",
           });
         }
+        const bytes = sizeOf(body.payload);
+        if (!makeRoom(bytes)) return json(res, 503, fullResponse);
         pairing.recent.push(now);
         metrics.requests++;
 
@@ -891,6 +1065,9 @@ export async function startRelay(opts: {
           needed,
           waiters: [],
           expiresAt,
+          lastPolled: now,
+          bytes,
+          decisionBytes: 0,
         });
         // The sealed request rides along: the service worker on the phone
         // holds the pairing key and can show the real title — Web Push
@@ -925,6 +1102,9 @@ export async function startRelay(opts: {
         if (!body.payload || typeof body.payload !== "object") {
           return json(res, 400, { error: "payload required" });
         }
+        // Kept on disk for a month: a heartbeat may not weigh what a
+        // request may (see MAX_STATUS_BYTES).
+        if (sizeOf(body.payload) > MAX_STATUS_BYTES) return json(res, 413, { error: "heartbeat too large" });
         const now = Date.now();
         const prev = pairing.status;
         // A server back from silence is always welcome, gap or not.
@@ -1058,8 +1238,11 @@ export async function startRelay(opts: {
         // Enough already? Late taps are acknowledged and dropped: with a
         // quorum of one this is the old "first tap wins".
         if (entry.decisions.length >= entry.needed) return json(res, 200, { ok: true });
+        const bytes = sizeOf(body.payload);
+        if (!makeRoom(bytes, entry)) return json(res, 503, fullResponse);
         metrics.decisions++;
         entry.decisions.push(body.payload);
+        entry.decisionBytes += bytes;
         for (const waiter of entry.waiters.splice(0)) waiter(entry.decisions);
         notifyListeners(getPairing(body.pairId), "decision", body.pairId);
         return json(res, 200, { ok: true });
@@ -1072,6 +1255,8 @@ export async function startRelay(opts: {
         if (!validId(pairId) || !validId(requestId)) return json(res, 400, { error: "bad ids" });
         const entry = getPairing(pairId).requests.get(requestId);
         if (!entry) return json(res, 404, { error: "unknown request" });
+        // Its gateway is still waiting: keep it past 30 minutes (lease).
+        entry.lastPolled = Date.now();
         // `after`: how many decisions the caller has already seen. It gets
         // an answer as soon as there are more — the first one right away.
         const after = Math.max(0, parseInt(url.searchParams.get("after") ?? "0", 10) || 0);

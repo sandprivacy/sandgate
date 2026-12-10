@@ -100,16 +100,27 @@ test("a request lives as long as its gateway waits, past the old 30 minutes", as
         body: JSON.stringify({ pairId, requestId, payload: { iv: "a", ct: "b" }, ...(ttlSec ? { ttlSec } : {}) }),
       });
     const long = "req_long" + "x".repeat(10);
+    const forgotten = "req_forgot" + "x".repeat(8);
     const legacy = "req_legacy" + "x".repeat(8);
     assert.equal((await post(long, 2 * 3600)).status, 200);
+    assert.equal((await post(forgotten, 2 * 3600)).status, 200);
     assert.equal((await post(legacy)).status, 200);
 
-    // The sweep keeps what is still awaited: the 2-hour request at 40
-    // minutes, but not one from a gateway that sent no lifetime (30 min).
+    const poll = (requestId: string, timeoutSec = 1) =>
+      fetch(`${relayUrl}/api/decision?pairId=${pairId}&requestId=${requestId}&timeoutSec=${timeoutSec}`);
+    // A gateway waiting on `long` holds a long-poll open, as a real one
+    // does all the time; nobody asks for `forgotten` any more.
+    const waiting = poll(long, 3);
+    await new Promise((r) => setTimeout(r, 500));
+
+    // At 40 minutes the sweep keeps what is still awaited: the 2-hour
+    // request its gateway is polling. Not the 2-hour one nobody asks for,
+    // nor one from a gateway that sent no lifetime: both go at 30 minutes,
+    // as every request did before 0.9.4.
     relay.sweep(Date.now() + 40 * 60_000);
-    const poll = (requestId: string) =>
-      fetch(`${relayUrl}/api/decision?pairId=${pairId}&requestId=${requestId}&timeoutSec=1`);
+    assert.equal((await waiting).status, 204);
     assert.equal((await poll(long)).status, 204, "the 2-hour request was dropped early");
+    assert.equal((await poll(forgotten)).status, 404, "a request nobody waits for must not outlive 30 minutes");
     assert.equal((await poll(legacy)).status, 404);
 
     relay.sweep(Date.now() + 2 * 3600_000 + 3 * 60_000);

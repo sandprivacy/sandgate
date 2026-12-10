@@ -78,7 +78,7 @@
   <ul>
     <li><strong>No SLA.</strong> It runs on one server, kept up with care and monitored, but if it is down your agents will wait and then refuse — safe, not available. Anything that matters should be able to fall back to your own relay.</li>
     <li><strong>Limits.</strong> 12 requests a minute and 5 unanswered per pairing (against flooding a phone), 240 API calls a minute per address (against abuse). Ordinary use never sees them.</li>
-    <li><strong>Data kept.</strong> Push endpoints, until you unpair. Requests, for 30 minutes at most, then dropped. IP addresses are not logged beyond what the web server needs to run; nothing is sold, shared or analysed.</li>
+    <li><strong>Data kept.</strong> Push endpoints, until you unpair. Requests, until whoever asked stops waiting: 30 minutes, or up to 24 hours while they are still waiting, then dropped. IP addresses are not logged beyond what the web server needs to run; nothing is sold, shared or analysed.</li>
     <li><strong>Pairing links</strong> are one-time claims that expire in ten minutes; the relay hands the sealed secret out once and forgets it.</li>
   </ul>
 

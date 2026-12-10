@@ -57,7 +57,7 @@ sudo systemctl enable --now sandgate-relay
 ## Watching it
 
 - `GET /api/health` — `{ok, version, server}` for an uptime check. Public, so it says nothing about use. `server` is the last release that changed what a server runs: the app offers servers an update against that, so a release that only touches the app or the relay does not ask every server to swap its binary.
-- `GET /api/metrics` — Prometheus text: requests, decisions, push sent/failed, claims issued/collected, rate-limited calls, active requests, pairings, uptime. Nothing per user. **Off unless you set a token**, and then only with it:
+- `GET /api/metrics` — Prometheus text: requests, decisions, push sent/failed, claims issued/collected, rate-limited calls, active requests, pairings, memory held and its ceiling, requests dropped or calls refused because the relay was full, uptime. Nothing per user. **Off unless you set a token**, and then only with it:
 
   ```bash
   openssl rand -hex 32                       # once; keep it with your secrets
@@ -67,6 +67,8 @@ sudo systemctl enable --now sandgate-relay
 
   Without the token, with a wrong one, or with none configured, the answer is the same 404. Wrong tokens count against the caller's per-address limit. A token shorter than 24 characters is refused at startup (metrics stay off, and the log says so). The header only: a token in a URL ends up in access logs. Before 0.9.1 these counters were public, which told anyone how much the relay was used and told an attacker whether their flood was being refused.
 - Rate limits: 12 requests/min and 5 undecided (unexpired) per pairing, against flooding a phone; 240 API calls/min per client address for pairings not in use, against invented pair ids. Calls about pairings in use are not counted there. 60 new entries on disk per address and hour (a device subscribing to a vault it had not subscribed to, a server's first heartbeat), against filling the state file; at most 20,000 subscribed pairings and 5,000 servers. An IPv6 client counts per /64, the block one subscriber is given: per address, rotating the last bits walked around every limit. `sandgate_relay_rate_limited_total` climbing fast means real clients are being refused — look at how the relay sees addresses.
+- Memory: what the relay holds for others — sealed requests, the decisions sent for them, pairing claims — is capped at 32 MB, for everyone together (`SANDGATE_RELAY_MEMORY_MB` changes it; keep it well under the process's memory: a container with 256 MB is fine at 32). Real use holds kilobytes. Before 0.9.4 there was no ceiling, and one address could make the relay hold 1,200 requests of 64 KB a minute within every limit above. Full, the relay first drops requests no gateway has asked for in a minute, oldest first, never one a gateway is waiting on; with nothing it may drop, it answers 503 (retryable, so gateways try again). `sandgate_relay_evicted_total` or `sandgate_relay_full_total` above zero means a flood, or a ceiling too low for your use; `sandgate_relay_held_bytes` shows where you stand.
+- A request lives until the timeout its gateway sends (24 hours at most), but past 30 minutes only while that gateway still polls for it; one nobody asks for goes at 30 minutes, as every request did before 0.9.4. Heartbeats over 16 KB and pairing claims over 8 KB are refused (real ones weigh under 1 KB).
 - A server that has not sent a heartbeat for 30 days is forgotten (its phone stops showing it).
 - Client addresses:
   - From Cloudflare's published ranges (proxied DNS straight to the relay port): `CF-Connecting-IP`, which Cloudflare sets itself.
@@ -135,4 +137,5 @@ cp /var/lib/sandgate/relay/relay-state.json /backup/sandgate-relay-state.json
 
 - The relay sees only sealed blobs (see "Security notes" in the main README); hosting it does not give the host access to any request content or decision.
 - Back up `relay-state.json` if you care about not re-pairing phones after a rebuild; losing it only means users run `sandgate pair` again.
+- Since 0.9.4 the relay saves `relay-state.json` whole: it writes `relay-state.json.tmp` beside it, then renames it over. A crash mid-save (an out-of-memory kill does not wait) leaves the previous file intact, where before it could leave half a file and a relay that would not start. A leftover `.tmp` is harmless; the next save overwrites it.
 - One relay serves any number of users; each pairing is isolated by an unguessable pair id and its own end-to-end key.

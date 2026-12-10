@@ -56,7 +56,9 @@ GET /api/claim?pairId=<pairId>   →  200 { "payload": <sealed> }  |  404 (used 
 Open the payload with the claim key and AAD `claim:<pairId>`; inside is
 `{ "secret": "<channel secret>", "name": "<display name>" }`. Store
 `{ pairId, secret, name }` and never send the secret anywhere again. The
-relay drops the blob after the first read, and after ten minutes.
+relay drops the blob after the first read, and after ten minutes. A
+gateway parks it with `POST /api/claim { pairId, payload }`; a payload
+over 8 KB is refused (`413`), a real one weighs a few hundred bytes.
 
 Older gateways print `#p=<pairId>&s=<secret>` — the secret directly.
 Accept both; prefer `c=`.
@@ -95,6 +97,21 @@ no longer listed nor counted against the pairing's limit (a gateway
 killed mid-wait never calls `/api/abandon`). Posting the same
 `requestId` again is a no-op, so a gateway may retry a request whose
 answer it never received.
+
+**Lifetime.** A request lives until its `ttlSec` (24 hours at most; 30
+minutes when absent), but past 30 minutes only while its gateway is
+still asking for it: a long-poll on `/api/decision` is open, or the
+gateway polled or posted the request within the last 5 minutes. A
+gateway waiting polls every 25 seconds, so this costs it nothing. A `404` from
+`/api/decision` while the gateway is still waiting means the relay no
+longer holds the request (it restarted, or dropped it to stay under its
+memory ceiling): post it again with the same `requestId` and keep
+waiting. A few times at most; past that, fail.
+
+**Memory ceiling.** What the relay holds for others (sealed requests,
+decisions, claims) is capped. Full, it first drops requests no gateway
+has asked for in a minute; with nothing it may drop, `POST /api/request`,
+`/api/decision` and `/api/claim` answer `503` with `"retryable": true`.
 
 **Retrying.** A 5xx, a dropped connection and a `429` whose body says
 `"retryable": true` (the per-address limit) are transient: retry with
@@ -239,7 +256,9 @@ DELETE /api/status { pairId }    uninstall: stopped on purpose, not dead
 ```
 
 The relay keeps the latest blob only and refuses one closer than 20 s
-to the previous (429). It can read nothing but *when* a pairing last
+to the previous (429), or a payload over 16 KB (413: it is kept on disk;
+a real heartbeat weighs under 1 KB, about 8 KB with every doctor finding
+failing). It can read nothing but *when* a pairing last
 spoke: past `quietAfterMs` (three missed beats plus a minute, at least
 ten minutes) it pushes `{ type: "server", state: "offline" }` once, and
 `"online"` when the next beat arrives. The app ages a status by the
@@ -252,7 +271,8 @@ A status not refreshed for 30 days is forgotten.
 Rate limits: 12 requests/minute and 5 undecided per pairing; 240 API
 calls/minute per client address for pairings not in use; 60 new
 subscribed pairings or first heartbeats per address and hour. IPv6
-addresses count per /64. A client that polls sensibly never meets them.
+addresses count per /64; 32 MB held for everyone together (see "Memory
+ceiling" above). A client that polls sensibly never meets them.
 
 ## 7. What a client must never do
 
