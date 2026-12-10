@@ -160,6 +160,7 @@ export class PwaApprover implements Approver {
     const approvedBy = new Set<string>();
     let approvedDecision: DecisionPayload | null = null;
     let hiccups = 0;
+    let reposts = 0;
     while (Date.now() < deadline) {
       const pollSec = Math.min(25, Math.max(1, Math.ceil((deadline - Date.now()) / 1000)));
       let res: Response;
@@ -180,6 +181,29 @@ export class PwaApprover implements Approver {
         continue;
       }
       if (res.status === 204) continue;
+      // The relay forgot the request: it restarted, and requests live in
+      // its memory only. Post it again with the same id and keep waiting:
+      // the phones are asked again. Approvals already read still count
+      // (one per device, see approvedBy). A few times at most, so a relay
+      // that keeps forgetting ends in an error instead of a ringing phone.
+      if (res.status === 404 && reposts < 3) {
+        reposts++;
+        try {
+          const again = await this.fetchWithTimeout(
+            this.url("/api/request"),
+            { method: "POST", headers: { "Content-Type": "application/json" }, body: postBody },
+            15
+          );
+          if (again.ok) {
+            seen = 0;
+            continue;
+          }
+        } catch {
+          // Unreachable for now: wait and ask again.
+        }
+        await sleep(Math.min(5000, 500 * 2 ** hiccups++));
+        continue;
+      }
       if (!res.ok && (await transient(res))) {
         await sleep(Math.min(5000, 500 * 2 ** hiccups++));
         continue;

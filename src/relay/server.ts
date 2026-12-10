@@ -514,12 +514,14 @@ export async function startRelay(opts: {
 
   /** Housekeeping, every minute; `now` is for tests. */
   const sweep = (now = Date.now()) => {
-    const cutoff = now - REQUEST_TTL_MS;
     const claimCutoff = now - claimTtl;
     for (const p of pairings.values()) {
       for (const [id, entry] of p.requests) {
         // Two minutes past its expiry: room for a gateway's last long-poll.
-        if (entry.ts < cutoff || now > entry.expiresAt + 2 * 60_000) p.requests.delete(id);
+        // The expiry is the gateway's own timeout (24 h at most, 30 min for
+        // gateways that send none): a request meant to wait hours for a
+        // human used to be dropped after 30 minutes regardless.
+        if (now > entry.expiresAt + 2 * 60_000) p.requests.delete(id);
       }
       if (p.claim && p.claim.ts < claimCutoff) p.claim = undefined;
     }
@@ -1109,5 +1111,10 @@ export async function startRelay(opts: {
   });
   const address = server.address();
   const port = typeof address === "object" && address ? address.port : opts.port;
-  return { close: () => server.close(), port, checkQuiet, sweep, metricsEnabled: metricsDigest !== null };
+  // Closing drops open long-polls too, as a restart would.
+  const close = () => {
+    server.close();
+    server.closeAllConnections();
+  };
+  return { close, port, checkQuiet, sweep, metricsEnabled: metricsDigest !== null };
 }
